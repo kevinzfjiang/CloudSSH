@@ -7,9 +7,13 @@ import { RdpPeerRooms } from './rdp-peer-rooms';
 import { RdpDevices } from './rdp-devices';
 import { deviceLabel, isDeviceKey, isDeviceSignature } from './rdp-device-auth';
 import { importRdpConnectKey, sealRdpLogin, type RdpLoginEnvelope } from './rdp-connect-crypto';
+import { decodeMobileBase64, isMobileOrigin } from './mobile-auth-proof';
+import { sealMobileEnvelope } from './mobile-envelope';
 
 const portColumn = `port INTEGER NOT NULL DEFAULT ${RDP_DEFAULT_PORT} CHECK(typeof(port)='integer' AND port BETWEEN 1 AND 65535)`;
-const withOptions = `SELECT p.*, o.tags, o.login, COALESCE(o.port, ${RDP_DEFAULT_PORT}) AS port, m.username_enc, m.identity_revision,
+const connectorPortColumn = `connector_port INTEGER NOT NULL DEFAULT ${RDP_DEFAULT_PORT} CHECK(typeof(connector_port)='integer' AND connector_port BETWEEN 1 AND 65535)`;
+const withOptions = `SELECT p.*, o.tags, o.login, COALESCE(o.port, ${RDP_DEFAULT_PORT}) AS port,
+  COALESCE(o.connector_port, ${RDP_DEFAULT_PORT}) AS connector_port, m.username_enc, m.identity_revision,
   m.created_at, m.updated_at, m.last_connected_at FROM rdp_profiles p
   LEFT JOIN rdp_profile_options o ON o.profile=p.id AND o.user_id=p.user_id
   LEFT JOIN rdp_card_metadata m ON m.profile=p.id AND m.user_id=p.user_id`;
@@ -24,6 +28,7 @@ interface Row {
   route: RdpRoute;
   host: string;
   port: number;
+  connector_port: number;
   fingerprint: string;
   access: string | null;
   tags: string | null;
@@ -41,8 +46,15 @@ export const rdpJson = (body: unknown, status = 200) => Response.json(body, {
   status, headers: { 'Cache-Control': 'no-store' },
 });
 const error = (status: number, code: string) => rdpJson({ code }, status);
-const profile = ({ id, revision, name, route, host, port, fingerprint, access, tags, login }: Row): RdpProfile => ({
-  id, revision, name, route, host, ...(route === 'direct' ? { port } : {}), fingerprint: fingerprint || null,
+function connectorPortFor(route: RdpRoute, port: number, savedOverride: number): number {
+  // Older forms wrote 3389 even when nobody set a local override. Keep explicitly saved
+  // non-default values but otherwise use the single public TCP port, if present.
+  if (savedOverride !== RDP_DEFAULT_PORT) return savedOverride;
+  return route === 'direct' ? port : RDP_DEFAULT_PORT;
+}
+const profile = ({ id, revision, name, route, host, port, connector_port, fingerprint, access, tags, login }: Row): RdpProfile => ({
+  id, revision, name, route, host, ...(route === 'direct' ? { port } : {}),
+  connectorPort: connectorPortFor(route, port, connector_port), fingerprint: fingerprint || null,
   hasAccessToken: !!access, hasLogin: !!login, tags: parseStoredServerTags(tags),
 });
 const digestPattern = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -65,11 +77,15 @@ export class RdpStore {
       route TEXT NOT NULL, host TEXT NOT NULL, fingerprint TEXT NOT NULL, access TEXT
     )`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS rdp_profile_options (
-      user_id INTEGER NOT NULL, profile TEXT NOT NULL, tags TEXT NOT NULL, login TEXT, ${portColumn},
+      user_id INTEGER NOT NULL, profile TEXT NOT NULL, tags TEXT NOT NULL, login TEXT, ${portColumn}, ${connectorPortColumn},
       PRIMARY KEY (user_id, profile)
     )`);
-    if (!this.sql.exec('PRAGMA table_info(rdp_profile_options)').toArray().some(col => col.name === 'port')) {
+    const optionColumns = this.sql.exec('PRAGMA table_info(rdp_profile_options)').toArray();
+    if (!optionColumns.some(col => col.name === 'port')) {
       this.sql.exec(`ALTER TABLE rdp_profile_options ADD COLUMN ${portColumn}`);
+    }
+    if (!optionColumns.some(col => col.name === 'connector_port')) {
+      this.sql.exec(`ALTER TABLE rdp_profile_options ADD COLUMN ${connectorPortColumn}`);
     }
     this.sql.exec(`CREATE TABLE IF NOT EXISTS rdp_card_metadata (
       user_id INTEGER NOT NULL, profile TEXT NOT NULL, username_enc TEXT, identity_revision INTEGER,
@@ -96,10 +112,10 @@ export class RdpStore {
     return this.peerRooms ??= new RdpPeerRooms({
       claim: async (user, ticket, binding, origin) => {
         const response = await this.claim(user, ticket, binding, true, origin);
-        return response.ok ? response.json<{ lease: string; profile: string; revision: number; device: string }>() : null;
+        return response.ok ? response.json<{ lease: string; profile: string; revision: number; device: string; port: number }>() : null;
       },
-      invite: (user, id, revision, origin, device, proof) => this.row(user, id)?.revision === revision &&
-        this.devices.invite(user, id, origin, device, proof),
+      invite: (user, id, revision, origin, device, proof, port) => this.row(user, id)?.revision === revision &&
+        this.devices.invite(user, id, origin, device, proof, port),
       record: (user, lease) => this.recordDesktop(user, lease),
       renew: (user, lease) => this.renewLease(user, lease),
       release: (user, lease) => { this.sql.exec('DELETE FROM rdp_leases WHERE user_id=? AND id=?', user, lease); },
@@ -185,13 +201,21 @@ export class RdpStore {
         ? this.peers.agent(userId, profileId, device, origin, proof) : error(401, 'connector_unavailable');
       const signature = request.headers.get('X-RDP-Device-Signature'), token = request.headers.get('X-RDP-Device-Token');
       if (!isDeviceSignature(signature) || !token || token.length > 280) return error(400, 'invalid_request');
-      return this.devices.standby(userId, profileId, device, origin, proof, signature, token);
+      return this.devices.standby(userId, profileId, device, origin, proof, signature, token,
+        request.headers.get('X-RDP-Device-Caps') === 'port-v1');
     }
     if (route === 'peer-browser') {
       if (request.method !== 'GET' || request.headers.get('Upgrade') !== 'websocket' || !origin) return error(400, 'invalid_request');
       const digest = request.headers.get('X-RDP-Binding'), idleMs = Number(request.headers.get('X-RDP-Idle'));
       return digestPattern(digest) && Number.isSafeInteger(idleMs) && idleMs >= 0
         ? this.peers.browser(userId, digest, idleMs, origin) : error(400, 'invalid_request');
+    }
+    if (route === 'mobile-login' && request.method === 'POST' && isMobileOrigin(origin)) {
+      return this.mobileLogin(userId, origin, await readRdpJson(request));
+    }
+    if (route === 'mobile-directory' && request.method === 'GET') {
+      const rows = this.sql.exec(`${withOptions} WHERE p.user_id=? ORDER BY p.name,p.id LIMIT ?`, userId, RDP_MAX_PROFILES).toArray() as unknown as Row[];
+      return rdpJson({ profiles: rows.map(profile) });
     }
     if (route === 'profiles') {
       if (request.method === 'GET') return this.cards(userId, origin);
@@ -323,6 +347,10 @@ export class RdpStore {
       ? input.port ?? (existing?.route === 'direct' ? existing.port : RDP_DEFAULT_PORT)
       : RDP_DEFAULT_PORT; // Not exposed or used for Tunnel; its Windows endpoint belongs to cloudflared.
     const sameTarget = existing?.route === input.route && existing.host === input.host && existing.port === port;
+    const connectorPortOverride = input.connectorPort ?? (sameTarget ? existing.connector_port : RDP_DEFAULT_PORT);
+    // A change to the effective listener retires trust/history, even if the relay target stays the same.
+    const sameDesktopTarget = sameTarget && connectorPortFor(existing.route, existing.port, existing.connector_port) ===
+      connectorPortFor(input.route, port, connectorPortOverride);
     if (!input.login && !(sameTarget && existing.login && input.login === undefined)) return error(400, 'login_required');
     let access = sameTarget && input.route === 'tunnel' ? existing.access : null;
     if (input.accessId !== undefined) {
@@ -335,7 +363,7 @@ export class RdpStore {
       const id = existing?.id ?? crypto.randomUUID();
       const revision = (existing?.revision ?? 0) + 1;
       // Preserve first-use acceptance during encryption/body parsing. A concurrent rotation changes revision.
-      const fingerprint = sameTarget && existing ? this.row(userId, id)?.fingerprint ?? '' : '';
+      const fingerprint = sameDesktopTarget && existing ? this.row(userId, id)?.fingerprint ?? '' : '';
       if (existing) {
         const result = this.sql.exec(`UPDATE rdp_profiles SET revision=?, name=?, route=?, host=?, fingerprint=?, access=?
           WHERE user_id=? AND id=? AND revision=?`, revision, input.name, input.route, input.host, fingerprint, access, userId, id, existing.revision);
@@ -350,16 +378,44 @@ export class RdpStore {
         this.sql.exec('INSERT INTO rdp_profiles VALUES (?, ?, ?, ?, ?, ?, ?, ?)', id, userId, revision, input.name, input.route, input.host, fingerprint, access);
       }
       const tags = JSON.stringify(input.tags ?? parseStoredServerTags(existing?.tags));
-      this.sql.exec(`INSERT INTO rdp_profile_options(user_id,profile,tags,login,port) VALUES (?,?,?,?,?)
-        ON CONFLICT(user_id,profile) DO UPDATE SET tags=excluded.tags,login=excluded.login,port=excluded.port`, userId, id, tags, login, port);
+      this.sql.exec(`INSERT INTO rdp_profile_options(user_id,profile,tags,login,port,connector_port) VALUES (?,?,?,?,?,?)
+        ON CONFLICT(user_id,profile) DO UPDATE SET tags=excluded.tags,login=excluded.login,port=excluded.port,connector_port=excluded.connector_port`, userId, id, tags, login, port, connectorPortOverride);
       const now = Date.now();
       this.sql.exec(`INSERT INTO rdp_card_metadata(user_id,profile,username_enc,identity_revision,created_at,updated_at)
         VALUES (?,?,?,?,?,?) ON CONFLICT(user_id,profile) DO UPDATE SET username_enc=excluded.username_enc,
         identity_revision=excluded.identity_revision, updated_at=excluded.updated_at,
         last_connected_at=CASE WHEN ? THEN last_connected_at ELSE NULL END`,
-      userId, id, usernameEnc, revision, existing ? null : now, now, sameTarget ? 1 : 0);
+      userId, id, usernameEnc, revision, existing ? null : now, now, sameDesktopTarget ? 1 : 0);
       return rdpJson(profile(this.row(userId, id)!), existing ? 200 : 201);
     });
+  }
+
+  /** Native direct connection only; no relay ticket, browser renewal or host trust mutation. */
+  private async mobileLogin(userId: number, origin: string, input: unknown) {
+    if (!input || typeof input !== 'object') return error(400, 'invalid_request');
+    const { profile: id, revision, accountId, deviceId, recipientKey, nonce, expiresAtMS } = input as Record<string, unknown>;
+    if (!isRdpId(id) || typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1 ||
+        typeof accountId !== 'string' || !decodeMobileBase64(accountId, 16) || typeof deviceId !== 'string' ||
+        !decodeMobileBase64(deviceId, 16) || typeof recipientKey !== 'string' || !decodeMobileBase64(recipientKey, 65) ||
+        typeof nonce !== 'string' || !decodeMobileBase64(nonce, 32) || typeof expiresAtMS !== 'number' ||
+        !Number.isSafeInteger(expiresAtMS) || expiresAtMS <= Date.now() || expiresAtMS - Date.now() > 45_000) {
+      return error(400, 'invalid_request');
+    }
+    const row = this.row(userId, id);
+    if (!row) return error(404, 'not_found');
+    if (row.revision !== revision) return error(409, 'server_changed');
+    if (row.route !== 'direct' || !row.login) return error(409, 'unsupported');
+    if (!digestPattern(row.fingerprint)) return error(409, 'host_unverified');
+    const login = await this.readLogin(userId, id, revision);
+    if (login instanceof Response) return login;
+    const box = await sealMobileEnvelope(recipientKey, nonce, [
+      'cloudssh-mobile-rdp-v1', origin, accountId, deviceId, id, String(revision), nonce, String(expiresAtMS),
+    ], { host: row.host, port: row.port, expectedFingerprint: row.fingerprint, login }, 8 * 1024);
+    const latest = this.row(userId, id);
+    if (!latest || latest.revision !== revision || latest.fingerprint !== row.fingerprint || expiresAtMS <= Date.now()) {
+      return error(409, 'server_changed');
+    }
+    return rdpJson(box);
   }
 
   private async readLogin(userId: number, id: string, revision: number) {
@@ -395,6 +451,9 @@ export class RdpStore {
       if (row.revision !== savedRevision) return error(409, 'profile_changed');
       const device = deviceOrigin ? this.devices.available(userId, id, deviceOrigin) : '';
       if (deviceOrigin ? !device : row.route === 'connector') return error(409, 'peer_unavailable');
+      // An older connector always dials local 3389; fail fast instead of letting it time out against another listener.
+      if (deviceOrigin && connectorPortFor(row.route, row.port, row.connector_port) !== RDP_DEFAULT_PORT &&
+          !this.devices.portCapable(userId, id, device!, deviceOrigin)) return error(409, 'peer_port_unsupported');
       if (this.count('rdp_tickets', userId) >= MAX_TICKETS) return error(429, 'ticket_limit');
       this.sql.exec('INSERT INTO rdp_tickets (hash,user_id,profile,revision,binding,expires,transport,origin,device) VALUES (?,?,?,?,?,?,?,?,?)',
         hash, userId, id, row.revision, binding, now + TICKET_MS, transport, deviceOrigin, device!);
@@ -412,16 +471,20 @@ export class RdpStore {
       const row = this.row(userId, token.profile);
       if (!row?.login || row.revision !== token.revision || this.count('rdp_leases', userId) >= MAX_SESSIONS) return null;
       // An older relay always dials 3389; don't let it start TLS/NLA against a different endpoint.
-      if (row.route === 'direct' && row.port !== RDP_DEFAULT_PORT && !supportsDirectPort) return null;
+      if (!deviceOrigin && row.route === 'direct' && row.port !== RDP_DEFAULT_PORT && !supportsDirectPort) return null;
       if (deviceOrigin ? !this.devices.matches(userId, row.id, token.device, deviceOrigin) : row.route === 'connector') return null;
+      const connectorPort = connectorPortFor(row.route, row.port, row.connector_port);
+      if (deviceOrigin && connectorPort !== RDP_DEFAULT_PORT &&
+          !this.devices.portCapable(userId, row.id, token.device, deviceOrigin)) return null;
       const lease = crypto.randomUUID();
       this.sql.exec('INSERT INTO rdp_leases VALUES (?, ?, ?, ?, ?)', lease, userId, row.id, row.revision, Date.now() + RDP_LEASE_MS);
-      return { lease, row, device: token.device };
+      return { lease, row, device: token.device, connectorPort };
     });
     if (!result) return error(409, 'ticket_rejected');
-    const { lease, row } = result;
-    // Peer signaling never needs the target address, Tunnel service token or Windows login.
-    if (deviceOrigin) return rdpJson({ lease, profile: row.id, revision: row.revision, device: result.device });
+    const { lease, row, device, connectorPort } = result;
+    // Peer signaling needs only the connector's local RDP port, never the public target address,
+    // Tunnel service token or Windows login.
+    if (deviceOrigin) return rdpJson({ lease, profile: row.id, revision: row.revision, device, port: connectorPort });
     try {
       const access: [string, string] | null = row.access ? JSON.parse(await this.decrypt(row.access, userId)) : null;
       if (this.row(userId, row.id)?.revision !== row.revision) return error(409, 'profile_changed');

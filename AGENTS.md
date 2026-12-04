@@ -13,7 +13,7 @@
 
 CloudSSH is a serverless Web SSH terminal built on Cloudflare Workers. Users connect to SSH servers through a browser-based terminal UI with integrated SFTP file management and AI Agent assistant.
 
-当前版本：`2.13.2`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
+当前版本：`2.14.2`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
 
 ## Architecture
 
@@ -29,6 +29,9 @@ CloudSSH is a serverless Web SSH terminal built on Cloudflare Workers. Users con
 src/
 ├── worker/           # Cloudflare Worker entry and Durable Objects
 │   ├── index.ts      # Main worker entry (request routing, bounded in-memory SSH rate limiting)
+│   ├── mobile-discovery.ts / mobile-api.ts / mobile-data.ts # HTTPS 网页设备管理、原生签名路由与本人数据白名单
+│   ├── mobile-authority.ts / mobile-auth-proof.ts # MobileAuthDO、一次性配对、设备密钥、逐请求防重放和撤销
+│   ├── mobile-direct-ssh.ts / mobile-envelope.ts # 在所属 UserDB 内封装选中目标的连接凭据，不新增中继
 │   ├── html-cache.ts # HTML ETag 计算与 304 协商缓存响应构造
 │   ├── version-check.ts # 官方 main 版本检查、有界读取与缓存
 │   ├── durable-object.ts  # SSHSessionDO - manages SSH sessions
@@ -133,6 +136,7 @@ frontend/
 │   ├── auth-challenge-dialog.ts # RFC 4256 multi-round authentication prompt UI
 │   ├── mobile-terminal.ts # Mobile viewport, shortcut toolbar, clipboard and landscape controller
 │   ├── mobile-shortcuts-manager.ts # 移动端快捷键管理器与可视化配置弹窗（云端同步 + 本地镜像双写）
+│   ├── mobile-devices.ts # 网页一次性绑定二维码、六位确认、逐设备管理；本地 qrcode-generator@2.0.4，无第三方二维码服务
 │   ├── mobile-input.ts    # Pure iOS IME diff and one-shot modifier helpers
 │   ├── known-hosts.ts     # 已验证主机指纹消息校验、本地/云端 TOFU 持久化
 │   ├── device-identity.ts # 分享会话秒级恢复设备非可导出 ECDSA P-256 身份密钥生成与持久化校验
@@ -257,7 +261,7 @@ The frontend is **NOT** served separately in production. The build process:
 
 ## Durable Objects
 
-Five Durable Objects handle state:
+Six Durable Objects handle state:
 
 1. **SSHSessionDO** (`src/worker/durable-object.ts`)
    - Manages WebSocket ↔ TCP socket connections
@@ -281,6 +285,10 @@ Five Durable Objects handle state:
    - Owns the deployment-local RDP device-envelope signing root; generated once on demand, never exported or configured as a Secret
    - Bound via `RDP_AUTHORITY` in both environments; append-only SQLite migration `v4`; UserDBDO owns verified device registrations and hibernatable presence
 
+6. **MobileAuthDO** (`src/worker/mobile-authority.ts`)
+   - Owns bounded, three-minute QR invitations (only hashes), pairing approval, public device keys and replay windows. No bearer tokens or accounts’ SSH/RDP secrets.
+   - Bound via `MOBILE_AUTH` in both environments; append-only SQLite migration `v5`. Same-origin Web owner signs off with phone-displayed code; a paired device only signs native routes, never Web login, and an old browser-login prototype cannot elevate into a binding. Revocation removes that device and all its scopes, including pending SSH credentials.
+
 ## Environment Variables
 
 Required for optional features (configured in `wrangler.toml` or Cloudflare Dashboard):
@@ -291,6 +299,7 @@ Required for optional features (configured in `wrangler.toml` or Cloudflare Dash
 - `TURNSTILE_SECRET` / `TURNSTILE_SITEKEY` - Bot verification（默认不部署，用户自行选择加入；经 Git/CLI 部署的实例建议 SECRET 用 Dashboard Secret 类型——Secret 不受 wrangler 部署覆盖）
 - `BASE_URL` - OAuth callback URL
 - `DEBUG_MODE` - Optional; `true` appends debug info to API responses（wrangler.toml `[vars]` 已声明 `DEBUG_MODE`）
+- `MOBILE_API_ENABLED` - Optional off switch. No new variables required: pairing is default for HTTPS GitHub/administrator password deployments with `MOBILE_AUTH`. `false` pauses only mobile routes. Anonymous and site Access modes are not supported; never bypass Access. See [mobile device pairing](docs/mobile-demo.md).
 - `IDLE_TIMEOUT` - Optional; user inactivity idle timeout duration (e.g. `30m`, `1h`, `1800`; defaults to `30m`; `0` disables idle timeout)。wrangler.toml `[vars]` 默认下发 `"30m"`，自定义请改配置文件
 - `ADMIN_PASSWORD_HASH` - Optional; 单管理员密码登录（`pbkdf2$sha256$<iterations>$<salt>$<verifier>`）。生成方式：部署后站点页脚「管理员密码登录设置」浏览器内生成（主路径，无需本地工具）或 `pnpm run hash-password`。非空即启用密码模式：与 GitHub OAuth 互斥且优先级更高，全实例仅本地管理员一个账号；置空/删除即刻退回 GitHub 模式
 
@@ -331,6 +340,11 @@ Required for optional features (configured in `wrangler.toml` or Cloudflare Dash
 | `/api/health` | GET | No | Health check |
 | `/api/version` | GET | No | 官方 main 最新稳定版本（缓存元数据，失败返回 latestVersion: null） |
 | `/api/config` | GET | No | Feature flags (turnstile, GitHub auth enabled) |
+| `/api/mobile/v1/capabilities` | GET HTTPS | No login | Reports pairing support without identity; unsupported modes/unknown routes are JSON 404. |
+| `/api/mobile/v1/owner/pairings[/:id][/approve]`, `/owner/devices[/:id]` | GET/POST/DELETE HTTPS | Existing Web account, strict same-origin writes | Create QR, verify the six digits shown on the phone, list/revoke each paired installation. |
+| `/api/mobile/v1/pair/claim`, `/pair/status`, `/device` | POST/GET/DELETE HTTPS | One-time QR/key proof or signed request | Pending claim can only check status or cancel. No extra mobile sign-in or cookies. |
+| `/api/mobile/v1/me`, `/servers`, `/data/*` | GET HTTPS | Signed device | Own account only, whitelisted data and no list secrets. `PUT /servers/:id` only changes name/tags with revision compare-and-swap. |
+| `/api/mobile/v1/grants/{challenge,redeem}`, `/rdp/:id/connection` | POST HTTPS | Signed device | Automatic on-demand credential envelope for one pinned direct target. No RDP browser ticket or extra user consent. |
 | `/api/cf-ssh-ca/sign` | POST | Same-Origin | Cloudflare Zero Trust 原生 SSH CA 证书签发代理 |
 | `/mcp` | POST | Personal Bearer Token | 无状态 Streamable HTTP：server_list / ssh_exec / sftp_list / sftp_read / sftp_write / session_output；GET/DELETE 返回 405 |
 | `/api/mcp/config` | GET/POST/PUT | Yes | 唯一配置元数据、首次幂等生成或修改逐服务器权限；无到期/撤销 |
@@ -355,7 +369,7 @@ pnpm run verify      # typecheck + test + build:frontend + test:e2e 完整门禁
 - E2E 首次运行需安装浏览器：`pnpm exec playwright install chromium webkit`。
 - Playwright CI 默认 2 个 worker 和完整 Chromium / 移动 WebKit；仅 `test` push 可通过 `bash scripts/push-test.sh --e2e=chromium` 或 `--e2e=skip` 显式缩小当次 E2E 范围，不影响 PR、手动验证或 `main`。所选项目保留全部用例、最多 2 次重试、首次重试 trace 与失败截图。HTML 报告位于 `playwright-report/`，JSON 位于 `test-results/results.json`；E2E 实际执行成功或失败时在部署密钥注入前上传两目录，保留 7 天（取消/未执行时不上传），不通过 `continue-on-error` 放行失败。可用 `CI=true pnpm exec playwright test --workers=1` 对照/回退排查；以同类 runner 的多轮耗时和稳定性评估，不预设提速比例，详见 `tests/README.md`。
 - E2E spec 统一从 `tests/e2e/fixtures.ts` 导入 `test` / `expect`。自动 context 级基础 Mock 仅放行初始化 GET；业务接口及写操作须显式按方法 Mock，未声明请求即使被前端 catch 也会使测试失败并附脱敏路径证据。`tests/e2e-fixtures.test.ts` 防止 spec 绕过 fixture（详见 `tests/README.md`）。
-- Playwright 使用全新 `--mode e2e --strictPort` Vite（不复用普通开发服务），E2E 禁用 Worker 代理和 Service Worker；`frontend/e2e-server.ts` 对漏网 API 返回带标记的 501 JSON，而非 SPA HTML，守卫同时捕获 `route.continue()` 绕过。生产构建与正常开发代理不受影响。
+- Playwright 使用全新 `--mode e2e --strictPort` Vite（不复用普通开发服务）。默认 4173 不自动漂移；本地可显式用 `CLOUDSSH_E2E_PORT` 指定回环测试源，WebSocket 与重定向夹具须使用同一源。E2E 禁用 Worker 代理和 Service Worker；`frontend/e2e-server.ts` 对漏网 API 返回带标记的 501 JSON，而非 SPA HTML，守卫同时捕获 `route.continue()` 绕过。生产构建与正常开发代理不受影响。
 - 新增前端文案必须同时提供 zh-CN/zh-TW/en-US 词条，`i18n.test.ts` 会校验多端词条对齐。
 
 ## Git 工作流规范
@@ -510,7 +524,7 @@ release: 发布 vX.Y.Z <主题>版本（如 `release: 发布 v1.10.2 工作流�
 - Windows 直连发送等待两个独立条件：WASM 已读累计 ACK 留出的 1MiB 硬额度，以及 Pion `BufferedAmount`（含 SCTP 已入队和未确认）在当前拥塞窗口 + 32KiB、最多 1MiB 的软额度内；每片仍 ≤16KiB，TCP 只额外读一片。由缓冲低水位或已读 ACK 唤醒，安装阈值后复查防丢唤醒；等待仍有 25s 上限，取消即释放。同一个有序可靠通道，不丢字节、不调 SCTP 的拥塞/重传算法或设置画质；直连浏览器在已读增量达 64KiB 或 8ms 回累计 ACK，Worker 中继保留 16ms 进度合并。调度与工具栏读数完全分离，界面继续默认单指标、展开详情。`TestLimitedDesktopInteraction` 仅回环限速验证模拟交互，不能当作公网输入到画面的测量。
 
 - WebRTC 固定使用 Cloudflare 的 STUN `3478/UDP` 与官方备用 `53/UDP`，没有 TURN；备用端口只帮助获得候选，不替代两端对等 UDP。保留约 14s 浏览器与 23s Worker 协商预算、证书和严格的 RDP 前置回退边界。失败预检只在浏览器 Console 输出一次白名单阶段/原因/ICE 状态/时长和候选类型数量；Windows 仅记录固定原因。不输出 SDP、IP、凭据或票据，不上报日志、不弹选路提示。实机 `checking` 后未出现 `failed` 不能单凭此判断代理。
-- 常驻 WebRTC 直连（[安装与验证](docs/rdp-peer.md)）：删除手动配对码原型；部署端不读 Secret，`RdpAuthorityDO` 自生成 32 字节签名根。新建 Windows 后显式点击「下载并绑定此设备」已经表示授权；同源 POST `connector-setup` 只把当前设备、修订与源绑定的 15 分钟单次 e3 授权放进专用 ZIP，不存明文、不缓存、不改原 EXE 字节。完整解压后安装器只读取自身同目录固定文件。注册锁定一个 Ed25519 密钥，Windows 服务首次签名单次待机挑战成功才自动提交绑定；已绑定设备不得被下载或重试覆盖。同一密钥只允许恢复丢失结果，旧手动授权不得升级成自动绑定，既有 d2 身份与证书保留；设备身份不等于用户登录。账号/设备/源分离，Access 机器路径仍必须可信原生准入。`RdpDevices` 在 UserDBDO 用 SQLite 注册并用 Hibernation WebSocket 维持待机，精确 ping 自动回应，绝不触发连接或发桌面数据。每次同源「打开桌面」重新出票，绑定传输、设备 ID、修订与浏览器，待机只接收一次性邀请，活动会话 12s 认证续租、设备端独立 35s 截止、保留两小时及用户空闲约束。解绑/删设备/换目标立即关闭并作废；仅改名称/登录保留身份但关闭旧会话。信令有界、SDP 不落盘、不接收二进制，桌面数据/ACK 只走有序 WebRTC 或既有中继。三种线路均可在同一账户设备上配置 WebRTC；公网直连和 Tunnel 是各自的备用路线，由已保存配置确定。只有在启动 FreeRDP、发送 RDP 字节之前直连失败才静默回退，不因证书、登录或已建立会话断线改线。桌面首帧后显示所选路径；WebRTC 线路 RTT 与桌面通道探针分列，普通中继不冒充 ICE 延迟。编辑时「WebRTC直连配置」置于连接栏主机输入框下，在「连接器」模式置于同列说明旁；未保存的新目标不签发安装包。安装引导仅显示当前步骤，将时效、绑定范围和测试校验放入折叠「安装须知」，未签名提示始终在测试下载前可见；绑定成功后不再显示安装说明。「连接器」模式从不经 Worker 拨号，无公网目标；首个会话仍在 CredSSP 前独立核对 Windows 证书。TLS/NLA、ACK、背压与禁止 TURN 不变。Go `tools/rdp-peer/` 的 Windows x64 服务运行于 LocalService，独立 SID/ACL、DPAPI、可卸载，仅拨 `127.0.0.1:3389`，不属于 SSH 工作区。`scripts/test-rdp-peer.mjs` 回环互操作不替代真机。
+- 常驻 WebRTC 直连（[安装与验证](docs/rdp-peer.md)）：删除手动配对码原型；部署端不读 Secret，`RdpAuthorityDO` 自生成 32 字节签名根。新建 Windows 后显式点击「下载并绑定此设备」已经表示授权；同源 POST `connector-setup` 只把当前设备、修订与源绑定的 15 分钟单次 e3 授权放进专用 ZIP，不存明文、不缓存、不改原 EXE 字节。完整解压后安装器只读取自身同目录固定文件。注册锁定一个 Ed25519 密钥，Windows 服务首次签名单次待机挑战成功才自动提交绑定；已绑定设备不得被下载或重试覆盖。同一密钥只允许恢复丢失结果，旧手动授权不得升级成自动绑定，既有 d2 身份与证书保留；设备身份不等于用户登录。账号/设备/源分离，Access 机器路径仍必须可信原生准入。`RdpDevices` 在 UserDBDO 用 SQLite 注册并用 Hibernation WebSocket 维持待机，精确 ping 自动回应，绝不触发连接或发桌面数据。每次同源「打开桌面」重新出票，绑定传输、设备 ID、修订与浏览器，待机只接收一次性邀请，活动会话 12s 认证续租、设备端独立 35s 截止、保留两小时及用户空闲约束。解绑/删设备/换目标立即关闭并作废；仅改名称/登录保留身份但关闭旧会话。信令有界、SDP 不落盘、不接收二进制，桌面数据/ACK 只走有序 WebRTC 或既有中继。三种线路均可在同一账户设备上配置 WebRTC；公网直连和 Tunnel 是各自的备用路线，由已保存配置确定。只有在启动 FreeRDP、发送 RDP 字节之前直连失败才静默回退，不因证书、登录或已建立会话断线改线。桌面首帧后显示所选路径；WebRTC 线路 RTT 与桌面通道探针分列，普通中继不冒充 ICE 延迟。编辑时「WebRTC直连配置」置于连接栏主机输入框下，在「连接器」模式置于同列说明旁；未保存的新目标不签发安装包。安装引导仅显示当前步骤，将时效、绑定范围和测试校验放入折叠「安装须知」，未签名提示始终在测试下载前可见；绑定成功后不再显示安装说明。「连接器」模式从不经 Worker 拨号，无公网目标；首个会话仍在 CredSSP 前独立核对 Windows 证书。TLS/NLA、ACK、背压与禁止 TURN 不变。Go `tools/rdp-peer/` 的 Windows x64 服务运行于 LocalService，独立 SID/ACL、DPAPI、可卸载，仅拨站点授权的本机回环 RDP 端口（默认 3389），不属于 SSH 工作区。`scripts/test-rdp-peer.mjs` 回环互操作不替代真机。
 
 - 证书确认（#216）：首次信任及明确换信共用有界等待；新客户端用票据控制帧 `certRotation: true` 声明可处理已有指纹的确认，旧客户端的行为不变。上游读 EOF、读异常和写失败走同一有界保持路径，关闭上游但保留浏览器确认与续租。浏览器确认限 85s、中继限 90s；尚未收到 `cert_wait` 时最多保持 5s，重复消息不能延长。只有信任已保存且收到中继 `cert_reconnect`，父工作区才可重连一次；新运行帧必须核对确认后的设备修订与 SHA-256 指纹后才能出票，重连 TLS 叶证书再次变化直接拒绝，不二次换信。禁止 iframe 自行刷新或按字节数、一般断线、租约失效、NLA/FreeRDP 错误猜测重试。租约失效与上游中断分别提示，不记为 Windows 主动关闭。
 
@@ -522,7 +536,7 @@ release: 发布 vX.Y.Z <主题>版本（如 `release: 发布 v1.10.2 工作流�
 
 - RDP 的 WinPR 浏览器客户端按 MS-NLMP §3.3.2 签发 NTLMv2 响应：沿有界 AV 列表到 `MsvAvEOL`（含结束项）再加 `Z(4)`，不能把缓冲区容量或固定截去若干字节当作实际长度。同时随包 LibreSSL 4.3.3 在 `ssl/ssl_tlsext.c` 为非 DTLS 的 TLS 1.3 客户端通告 `psk_key_exchange_modes`（`psk_dhe_ke`，保持 `tlsext_psk_client_needs` 为 0 不启用 PSK 恢复，不强制降级 TLS 1.2），避免 Server 2025 Schannel 在 TLS 1.3 CredSSP 阶段跳过票据或静默超时。两项修正在 `scripts/build-freerdp.sh` 应用；`rdp-native-input.spec.ts` 校验 ClientHello 扩展 `45` 与 `pyspnego` 双向绑定（显式 `CLOUDSSH_TEST_CREDSSP_PYTHON` 启用 TLS 1.2/1.3 到 MCS 即止，禁止记录令牌、读取委托凭据或联网访问 Windows；参考端通过不等于目标机首帧）。
 
-- RDP 端口（#208）：直连用与 SSH 相同的主机／端口布局；Tunnel 禁用隐藏端口并由 cloudflared 配置。旧设备的 `rdp_profile_options` 幂等补列，默认为 3389；编辑省略端口保留原直连端口，不能静默切回 3389。改端口重置凭据继承、TOFU 和最近连接，撤销旧票据/租约。仅以 UserDB claim 的权威端口出站；旧中继不领取非默认端口租约，WASM 的 `/v:127.0.0.1:3389` 只是适配器占位。仅保存的 `direct` 设备且最终出票走 `relay` 时，以同源、同修订档案的规范主机（无端口、裸 IPv6）设置 FreeRDP `/server-name`，构造 CredSSP `TERMSRV/<host>`；DNS 名也用于 TLS SNI，IP 字面量不发 SNI。不把 Tunnel 入口或连接器标签当作 Windows 身份，不探测 PTR 或从证书猜名；保留实际 TLS 指纹与 NLA 门控。已核验证书后首帧前的公网 TCP 中继 EOF/读失败/写失败仅映射为固定本地提示，不回显原始关闭原因、不据此归因。
+- RDP 端口（#208）：直连用与 SSH 相同的主机／端口布局；Tunnel 禁用隐藏端口并由 cloudflared 配置。旧设备的 `rdp_profile_options` 幂等补列，默认为 3389；编辑省略端口保留原直连端口，不能静默切回 3389。改端口重置凭据继承、TOFU 和最近连接，撤销旧票据/租约。仅以 UserDB claim 的权威端口出站；旧中继不领取非默认端口租约，WASM 的 `/v:127.0.0.1:3389` 只是适配器占位。WebRTC 连接器默认复用已保存的公网直连 `port`，无此端口时用 3389；表单只填一次，留空用 3389，不能推断 NAT 内外端口映射。同一目标保留旧 `connector_port` 的非默认覆盖值（3389 表示自动）；只改变有效本机覆盖端口时重置 TOFU 和最近连接、撤销旧票据/租约，但保留绑定。待机以白名单 `X-RDP-Device-Caps: port-v1` 声明能力（仅特性提示，签名挑战仍是授权），邀请仅向具备能力的设备携带非默认权威端口；旧连接器的非默认端口出票被快速拒绝 `peer_port_unsupported`（有备用线路则静默回退中继，纯连接器模式显示升级提示）。连接器仍仅拨 127.0.0.1 回环，端口经 `isRdpPort` 校验。仅保存的 `direct` 设备且最终出票走 `relay` 时，以同源、同修订档案的规范主机（无端口、裸 IPv6）设置 FreeRDP `/server-name`，构造 CredSSP `TERMSRV/<host>`；DNS 名也用于 TLS SNI，IP 字面量不发 SNI。不把 Tunnel 入口或连接器标签当作 Windows 身份，不探测 PTR 或从证书猜名；保留实际 TLS 指纹与 NLA 门控。已核验证书后首帧前的公网 TCP 中继 EOF/读失败/写失败仅映射为固定本地提示，不回显原始关闭原因、不据此归因。
 - RDP 双栈直连与 DDNS：`parseRdpDirectHost` 共享规范域名/字面量，保存稳定主机名，不保存 DNS 结果。不复用 SSH 的宽松查验：`rdp-direct-dns.ts` 在每次拨号并行读取固定 DoH 源的 A/AAAA，预算 2.5s、每响应 ≤12KiB / 64 条；解析失败、截断、无地址或任何非公网记录则拒绝。仅传已验证字面量给 `connect`，至多 3 个、IPv4 与 IPv6 交错尝试，所有失败或取消的 socket 及时清理。仅 TCP 建连前可回退；DNS 改址不改已存目标或 TOFU，任何证书不匹配仍在 CredSSP 前拒绝。私网目标仍走 Tunnel，不能放宽 Worker 直连；真实 IPv6/AAAA-only/双栈首帧须用部署后的 Worker 与授权 Windows 验收。
 - RDP 键鼠：打开工作区时不要默认聚焦「返回」。首帧与全屏切换后交还画布焦点，保留明确选择的返回按钮和证书弹窗；RDP 模态期间 SSH 的 Esc 返回快捷键不得改变底层视图。仅在就绪画布上取消右键菜单及前进/后退侧键的浏览器默认行为，不截断 SDL 指针事件、不屏蔽站点导航。FreeRDP 启动前在 MEMFS 写入 `SDL_KeyModMask: ["KMOD_NONE"]` 禁用本地快捷键，不用 JS 改写远端扫描码；更新随包客户端时用 `rdp-native-input.spec.ts` 验证其实际读取路径。
 
@@ -545,7 +559,7 @@ release: 发布 vX.Y.Z <主题>版本（如 `release: 发布 v1.10.2 工作流�
 | Production | `cloudssh` | `main` | `<name>.workers.dev` + 自定义域名 |
 | Test | `cloudssh-test` | `test` | `<name>-test.workers.dev` + 自定义域名 |
 
-两个环境的 Durable Objects（SSHSessionDO、UserDBDO、SSHShareDO、MCPExecutionDO、RdpAuthorityDO）数据完全隔离。
+两个环境的 Durable Objects（SSHSessionDO、UserDBDO、SSHShareDO、MCPExecutionDO、RdpAuthorityDO、MobileAuthDO）数据完全隔离。
 
 ### 部署方式
 
